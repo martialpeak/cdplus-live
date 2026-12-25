@@ -1,0 +1,50 @@
+name: Update Series Schedules (TVMaze)
+
+on:
+  schedule:
+    # Daily at 02:30 UTC (06:00 Tehran time)
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+    inputs:
+      full:
+        description: 'Force full refresh including ended shows'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-series-schedules
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build catalog-matched series schedules from TVMaze + IMDb
+        run: |
+          if [ "${{ github.event.inputs.full }}" = "true" ]; then
+            python3 scripts/build_series_schedules.py --full
+          else
+            python3 scripts/build_series_schedules.py
+          fi
+
+      - name: Commit updated series_schedules.json if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet series_schedules.json; then
+            echo "No changes to series_schedules.json"
+            exit 0
+          fi
+          git add series_schedules.json
+          git commit -m "Update series_schedules.json from TVMaze"
+          git push
