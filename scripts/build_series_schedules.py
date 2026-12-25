@@ -1,53 +1,494 @@
 #!/usr/bin/env python3
-"""Build series_schedules.json from TVMaze: next 7 days, US/GB TV + web streaming.
-Only scripted/animation/documentary shows (news/talk/sports/reality excluded)."""
-import json, re, sys, urllib.request
-from datetime import date, timedelta, datetime, timezone
+"""Build catalog-matched series_schedules.json for CD Plus (moviebrowser-data).
 
-KEEP = {"Scripted", "Animation", "Documentary", "Variety"}
-def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "cdplus-live/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.load(r)
+Sources (running on GitHub Actions outside Iran, zero filtering):
+  1. TVMaze API (primary): exact next-episode airtime, weekday, network, status, ended year, previous episode.
+  2. IMDb Suggest + GraphQL (fallback): catches regional/Iranian/Turkish shows missing from TVMaze.
 
-def clean(html):
-    if not html: return None
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip() or None
+Incremental smart caching:
+  - Already-ended shows checked within the last 30 days are reused without re-querying TVMaze.
+  - Running / TBD / In Development / newly added series are refreshed every daily run.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
 
-items, seen = [], set()
-today = date.today()
-for d in range(7):
-    day = (today + timedelta(days=d)).isoformat()
-    urls = [f"https://api.tvmaze.com/schedule?country=US&date={day}",
-            f"https://api.tvmaze.com/schedule?country=GB&date={day}",
-            f"https://api.tvmaze.com/schedule/web?date={day}"]
-    for url in urls:
-        try: eps = fetch(url)
-        except Exception as e:
-            print(f"WARN {url}: {e}", file=sys.stderr); continue
-        for ep in eps:
-            show = ep.get("_embedded", {}).get("show") or ep.get("show") or {}
-            if show.get("type") not in KEEP: continue
-            key = (show.get("id"), ep.get("season"), ep.get("number"), ep.get("airstamp"))
-            if key in seen: continue
-            seen.add(key)
-            net = (show.get("network") or {}).get("name") or (show.get("webChannel") or {}).get("name")
-            img = (show.get("image") or {}).get("medium")
-            items.append({
-                "show_id": show.get("id"), "show_name": show.get("name"),
-                "show_type": show.get("type"), "genres": show.get("genres") or [],
-                "language": show.get("language"), "network": net,
-                "image": img, "rating": (show.get("rating") or {}).get("average"),
-                "episode_name": ep.get("name"), "season": ep.get("season"),
-                "number": ep.get("number"), "airdate": ep.get("airdate"),
-                "airtime": ep.get("airtime"), "airstamp": ep.get("airstamp"),
-                "runtime": ep.get("runtime") or show.get("averageRuntime"),
-                "summary": clean(ep.get("summary")) or clean(show.get("summary")),
-                "tvmaze_url": ep.get("url"),
-            })
-items.sort(key=lambda x: x["airstamp"] or "")
-out = {"generated_at": datetime.now(timezone.utc).isoformat(),
-       "source": "TVMaze", "days": 7, "count": len(items), "items": items}
-with open("series_schedules.json", "w", encoding="utf-8") as f:
-    json.dump(out, f, ensure_ascii=False, indent=1)
-print(f"series_schedules.json: {len(items)} episodes")
+CATALOG_RAW = "https://raw.githubusercontent.com/martialpeak/moviebrowser-data/main/"
+OUT_FILE = "series_schedules.json"
+ENDED_REUSE_SECONDS = 30 * 86400
+TVMAZE_MIN_INTERVAL = 0.54
+
+SERIES_TITLE_ALIASES = {
+    "حریم سلطان": "Muhteşem Yüzyıl",
+    "harime soltan": "Muhteşem Yüzyıl",
+    "ماه و پیکر": "Muhteşem Yüzyıl: Kösem",
+    "mah peykar": "Muhteşem Yüzyıl: Kösem",
+    "آلپ ارسلان": "Alparslan: Büyük Selçuklu",
+    "alparslan buyuk selcuklu": "Alparslan: Büyük Selçuklu",
+    "من در این جهان نمیگنجم": "Ben Bu Cihana Sığmazam",
+    "ben bu cihanna sigmazam": "Ben Bu Cihana Sığmazam",
+    "درخشش دریا": "Yakamoz S-245",
+    "yakamoz s 245": "Yakamoz S-245",
+    "فاطما گل": "Fatmagül'ün Suçu Ne?",
+    "fatmagul": "Fatmagül'ün Suçu Ne?",
+    "لطیفه": "Kara Para Aşk",
+    "latifeh": "Kara Para Aşk",
+    "چشم چران عمارت": "Yalı Çapkını",
+    "yali capkini": "Yalı Çapkını",
+    "شربت زغال اخته": "Kızılcık Şerbeti",
+    "kizilcik serbeti": "Kızılcık Şerbeti",
+    "زندگی باشکوه من": "Şahane Hayatım",
+    "sahane hayatim": "Şahane Hayatım",
+    "سیب ممنوعه": "Yasak Elma",
+    "sib mamnooe": "Yasak Elma",
+    "گل جمال": "Gülcemal",
+    "goljamal": "Gülcemal",
+    "خواهران و برادران": "Kardeşlerim",
+    "kardeslerim": "Kardeşlerim",
+    "تو در خانه ام را بزن": "Sen Çal Kapımı",
+    "sen cal kapimi": "Sen Çal Kapımı",
+    "ستاره شمالی": "Kuzey Yildizi",
+    "kuzey yildizi ilk ask": "Kuzey Yildizi",
+    "یشیلچام": "Yeşilçam",
+    "yesilcam": "Yeşilçam",
+    "قیام ارطغرل": "Diriliş Ertuğrul",
+    "قیام عثمان": "Kuruluş: Osman",
+    "قیام اورهان": "Kuruluş: Orhan",
+    "عشق سیاه و سفید": "Siyah Beyaz Aşk",
+    "گودال": "Çukur",
+    "تپه بادخیز": "Rüzgarlı Tepe",
+    "بهار": "Bahar",
+    # Iranian VOD series
+    "پوست شیر": "The Lion Skin",
+    "زخم کاری": "Zakhm Kari",
+    "شهرزاد": "Shahrzad",
+    "جیران": "Jeyran",
+    "افعی تهران": "Tehran Viper",
+    "در انتهای شب": "At the End of the Night",
+    "تاسیان": "Tasian",
+    "وحشی": "Vahshi",
+    "آکتور": "The Actor",
+    "یاغی": "Rebel",
+    "خاتون": "Khatoon",
+    "قورباغه": "Frog",
+}
+
+IMDB_TT_RE = re.compile(r"^tt\d{5,}$")
+_last_tvmaze_ts = 0.0
+
+
+def norm_search(s: str) -> str:
+    if not s:
+        return ""
+    s = s.replace("ي", "ی").replace("ئ", "ی").replace("ك", "ک").replace("ة", "ه").replace("ؤ", "و")
+    s = s.replace("آ", "ا").replace("أ", "ا").replace("إ", "ا").replace("\u200c", " ")
+    s = re.sub(r"[^\w\s\u0600-\u06FF]", " ", s.lower())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def to_ascii_query(raw: str) -> str:
+    if not raw:
+        return ""
+    tr = str.maketrans("ıİğĞşŞçÇöÖüÜ", "iIgGsScCoOuU")
+    s = unicodedata.normalize("NFD", raw.translate(tr))
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn")
+    s = re.sub(r"[^a-zA-Z0-9\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def resolve_alias(title: str, english_title: str) -> str:
+    nfa = norm_search(title)
+    nen = norm_search(english_title)
+    for alias, target in SERIES_TITLE_ALIASES.items():
+        na = norm_search(alias)
+        if not na:
+            continue
+        if nfa == na or nen == na or (len(na) >= 5 and (na in nfa or na in nen)):
+            return target
+    raw = (english_title or title or "")
+    raw = re.sub(r"[\(（].*?[\)）]", "", raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def pace_tvmaze():
+    global _last_tvmaze_ts
+    now = time.monotonic()
+    wait = TVMAZE_MIN_INTERVAL - (now - _last_tvmaze_ts)
+    if wait > 0:
+        time.sleep(wait)
+    _last_tvmaze_ts = time.monotonic()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_no_redir_opener = urllib.request.build_opener(NoRedirect)
+
+
+def http_json(url: str, headers=None, data=None, timeout=20, is_tvmaze=False):
+    hdrs = {"User-Agent": "cdplus-live/2.0"}
+    if headers:
+        hdrs.update(headers)
+    for attempt in range(4):
+        if is_tvmaze:
+            pace_tvmaze()
+        req = urllib.request.Request(url, data=data, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if e.code == 429 and attempt < 3:
+                time.sleep(3.0 * (attempt + 1))
+                continue
+            if e.code in (500, 502, 503, 504) and attempt < 3:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            return None
+        except Exception:
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            return None
+    return None
+
+
+def tvmaze_lookup_id_by_imdb(imdb_id: str):
+    url = f"https://api.tvmaze.com/lookup/shows?imdb={urllib.parse.quote(imdb_id)}"
+    for attempt in range(4):
+        pace_tvmaze()
+        req = urllib.request.Request(url, headers={"User-Agent": "cdplus-live/2.0"})
+        try:
+            with _no_redir_opener.open(req, timeout=15) as r:
+                data = json.loads(r.read().decode("utf-8"))
+                return data.get("id")
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                loc = e.headers.get("Location", "")
+                m = re.search(r"/shows/(\d+)", loc)
+                return int(m.group(1)) if m else None
+            if e.code == 404:
+                return None
+            if e.code == 429 and attempt < 3:
+                time.sleep(3.0 * (attempt + 1))
+                continue
+            return None
+        except Exception:
+            if attempt < 2:
+                time.sleep(1.5)
+                continue
+            return None
+    return None
+
+
+def map_tvmaze_status(raw: str) -> str:
+    s = (raw or "").lower()
+    if s == "running":
+        return "running"
+    if s == "ended":
+        return "ended"
+    if s == "to be determined":
+        return "tbd"
+    if s == "in development":
+        return "in_development"
+    return "unknown"
+
+
+def parse_tvmaze_show(show: dict, now_ts: int) -> dict:
+    emb = show.get("_embedded") or {}
+    nxt = emb.get("nextepisode")
+    prv = emb.get("previousepisode")
+    net = (show.get("network") or {}).get("name") or (show.get("webChannel") or {}).get("name") or ""
+    sched = show.get("schedule") or {}
+    days = sched.get("days") or []
+    t_str = sched.get("time") or ""
+    ended = show.get("ended") or ""
+    end_year = ended[:4] if len(ended) >= 4 else ""
+
+    entry = {
+        "s": map_tvmaze_status(show.get("status", "")),
+        "src": "tvmaze",
+        "tid": show.get("id"),
+        "ck": now_ts,
+    }
+    if net:
+        entry["net"] = net
+    if days:
+        entry["days"] = days
+    if t_str:
+        entry["time"] = t_str
+    if end_year:
+        entry["end"] = end_year
+
+    if isinstance(nxt, dict) and (nxt.get("airstamp") or nxt.get("airdate")):
+        nx_obj = {}
+        if nxt.get("season"):
+            nx_obj["s"] = int(nxt["season"])
+        if nxt.get("number"):
+            nx_obj["e"] = int(nxt["number"])
+        if nxt.get("name"):
+            nx_obj["n"] = str(nxt["name"])[:80]
+        if nxt.get("airdate"):
+            nx_obj["d"] = str(nxt["airdate"])
+        if nxt.get("airstamp"):
+            nx_obj["ts"] = str(nxt["airstamp"])
+        entry["nx"] = nx_obj
+
+    if isinstance(prv, dict) and (prv.get("season") or prv.get("airdate")):
+        pv_obj = {}
+        if prv.get("season"):
+            pv_obj["s"] = int(prv["season"])
+        if prv.get("number"):
+            pv_obj["e"] = int(prv["number"])
+        if prv.get("airdate"):
+            pv_obj["d"] = str(prv["airdate"])
+        entry["pv"] = pv_obj
+
+    return entry
+
+
+def resolve_imdb_fallback(imdb_id: str, query: str, now_ts: int):
+    target_id = imdb_id if IMDB_TT_RE.match(imdb_id or "") else ""
+    if not target_id:
+        clean = to_ascii_query(query)
+        if len(clean) >= 2 and clean[0].isalnum():
+            url = f"https://v3.sg.media-imdb.com/suggestion/{clean[0].lower()}/{urllib.parse.quote(clean)}.json"
+            sug = http_json(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+            for item in (sug or {}).get("d") or []:
+                cid = (item.get("id") or "").strip()
+                qid = (item.get("qid") or "").lower()
+                ql = (item.get("q") or "").lower()
+                if IMDB_TT_RE.match(cid) and (qid in ("tvseries", "tvminiseries") or "tv" in ql):
+                    target_id = cid
+                    break
+    if not target_id:
+        return None
+
+    gql = (
+        "query SeriesInfo($id: ID!) { title(id: $id) { "
+        "releaseYear { year endYear } "
+        "episodes { seasons { number } episodes(first: 1) { total } displayableSeasons(first: 25) { total } "
+        "latest: episodes(first: 12, sort: { by: RELEASE_DATE, order: DESC }) { "
+        "edges { node { titleText { text } releaseDate { year month day } "
+        "series { episodeNumber { seasonNumber episodeNumber } } } } } } } }"
+    )
+    payload = json.dumps({"query": gql, "variables": {"id": target_id}}).encode("utf-8")
+    hdrs = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "x-imdb-client-name": "imdb-web-next",
+        "x-imdb-user-country": "US",
+        "x-imdb-user-language": "en-US",
+        "Origin": "https://www.imdb.com",
+        "Referer": "https://www.imdb.com/",
+    }
+    resp = http_json("https://api.graphql.imdb.com/", headers=hdrs, data=payload, timeout=15)
+    title_obj = ((resp or {}).get("data") or {}).get("title")
+    if not title_obj:
+        return None
+    ry = title_obj.get("releaseYear") or {}
+    end_y = ry.get("endYear")
+    eps = title_obj.get("episodes") or {}
+    total_seasons = max(len(eps.get("seasons") or []), (eps.get("displayableSeasons") or {}).get("total") or 0)
+    total_episodes = (eps.get("episodes") or {}).get("total") or 0
+    if not ry.get("year") and not total_seasons and not total_episodes:
+        return None
+
+    today_dt = datetime.now(timezone.utc)
+    today_num = today_dt.year * 10000 + today_dt.month * 100 + today_dt.day
+    next_ep, next_num = None, 99999999
+    last_ep, last_rank, last_dnum = None, -1, -1
+
+    for edge in ((eps.get("latest") or {}).get("edges") or []):
+        node = (edge or {}).get("node") or {}
+        rd = node.get("releaseDate") or {}
+        y, m, d = rd.get("year"), rd.get("month"), rd.get("day")
+        if not (y and m and d):
+            continue
+        dnum = int(y) * 10000 + int(m) * 100 + int(d)
+        dstr = f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+        ep_num = ((node.get("series") or {}).get("episodeNumber") or {})
+        sn = int(ep_num.get("seasonNumber") or 0)
+        en = int(ep_num.get("episodeNumber") or 0)
+        ename = ((node.get("titleText") or {}).get("text") or "")[:80]
+        if dnum > today_num:
+            if dnum < next_num:
+                next_num = dnum
+                next_ep = {"s": sn, "e": en, "n": ename, "d": dstr, "ts": f"{dstr}T18:00:00Z"}
+        else:
+            rank = sn * 10000 + en
+            if last_ep is None or rank > last_rank or (rank == last_rank and dnum > last_dnum):
+                last_rank, last_dnum = rank, dnum
+                last_ep = {"s": sn, "e": en, "d": dstr}
+
+    entry = {
+        "s": "ended" if end_y else "running",
+        "src": "imdb",
+        "net": "IMDb",
+        "ck": now_ts,
+    }
+    if end_y:
+        entry["end"] = str(end_y)
+    if total_seasons:
+        entry["tsn"] = int(total_seasons)
+    if total_episodes:
+        entry["tep"] = int(total_episodes)
+    if next_ep:
+        entry["nx"] = next_ep
+    if last_ep:
+        entry["pv"] = last_ep
+    return entry
+
+
+def is_series(m: dict) -> bool:
+    cat = (m.get("category") or "").lower()
+    if "series" in cat:
+        return True
+    if m.get("media_type") == "series":
+        return True
+    if (m.get("seasons_count") or 0) > 0:
+        return True
+    return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--full", action="store_true", help="Ignore 30-day cache for ended shows")
+    args = ap.parse_args()
+
+    now_ts = int(time.time())
+    prev_items = {}
+    if not args.full and os.path.exists(OUT_FILE):
+        try:
+            old = json.load(open(OUT_FILE, "r", encoding="utf-8"))
+            if old.get("schema") == 2 and isinstance(old.get("items"), dict):
+                prev_items = old["items"]
+        except Exception:
+            prev_items = {}
+
+    manifest = http_json(CATALOG_RAW + "manifest.json", timeout=25)
+    if not manifest:
+        raise SystemExit("Failed to fetch manifest.json from moviebrowser-data")
+
+    movie_shards = [f["path"] for f in (manifest.get("data_files") or []) if f.get("path", "").startswith("data/movies-")]
+    if not movie_shards:
+        movie_shards = [f"data/movies-{i:02d}.json" for i in range(10)]
+
+    series_list = []
+    for sp in movie_shards:
+        shard = http_json(CATALOG_RAW + sp, timeout=30)
+        if not isinstance(shard, list):
+            continue
+        for m in shard:
+            if isinstance(m, dict) and m.get("message_id") and is_series(m):
+                series_list.append(m)
+
+    print(f"Catalog version={manifest.get('version')} total_series={len(series_list)}")
+
+    items = {}
+    by_imdb = {}
+    stats = {"reused": 0, "tvmaze": 0, "imdb": 0, "missed": 0}
+
+    for idx, m in enumerate(series_list, 1):
+        mid = str(m["message_id"])
+        title = (m.get("title") or "").strip()
+        en_title = (m.get("english_title") or "").strip()
+        imdb_id = (m.get("imdb_id") or "").strip()
+        query = resolve_alias(title, en_title)
+
+        prev = prev_items.get(mid)
+        if (
+            not args.full
+            and isinstance(prev, dict)
+            and prev.get("s") == "ended"
+            and (now_ts - int(prev.get("ck") or 0)) < ENDED_REUSE_SECONDS
+        ):
+            items[mid] = prev
+            if IMDB_TT_RE.match(imdb_id):
+                by_imdb[imdb_id] = mid
+            stats["reused"] += 1
+            continue
+
+        entry = None
+        # 1a. Fast path: reuse stored TVMaze show ID
+        if isinstance(prev, dict) and prev.get("tid"):
+            show = http_json(
+                f"https://api.tvmaze.com/shows/{int(prev['tid'])}?embed[]=nextepisode&embed[]=previousepisode",
+                is_tvmaze=True,
+            )
+            if show and show.get("id"):
+                entry = parse_tvmaze_show(show, now_ts)
+
+        # 1b. TVMaze lookup by IMDb ID (301 header -> 1 full GET)
+        if entry is None and IMDB_TT_RE.match(imdb_id):
+            tid = tvmaze_lookup_id_by_imdb(imdb_id)
+            if tid:
+                show = http_json(
+                    f"https://api.tvmaze.com/shows/{tid}?embed[]=nextepisode&embed[]=previousepisode",
+                    is_tvmaze=True,
+                )
+                if show and show.get("id"):
+                    entry = parse_tvmaze_show(show, now_ts)
+
+        # 1c. TVMaze lookup by Persian/Finglish alias or English title
+        if entry is None and len(query) >= 2:
+            q_url = (
+                "https://api.tvmaze.com/singlesearch/shows?q="
+                + urllib.parse.quote(query)
+                + "&embed[]=nextepisode&embed[]=previousepisode"
+            )
+            show = http_json(q_url, is_tvmaze=True)
+            if show and show.get("id"):
+                entry = parse_tvmaze_show(show, now_ts)
+
+        # 2. IMDb GraphQL fallback for anything missing from TVMaze
+        if entry is None:
+            entry = resolve_imdb_fallback(imdb_id, query, now_ts)
+
+        if entry is not None:
+            items[mid] = entry
+            if IMDB_TT_RE.match(imdb_id):
+                by_imdb[imdb_id] = mid
+            stats[entry["src"]] += 1
+        else:
+            stats["missed"] += 1
+
+        if idx % 50 == 0 or idx == len(series_list):
+            print(f"Progress {idx}/{len(series_list)}: {stats}", flush=True)
+
+    tvmaze_total = sum(1 for v in items.values() if v.get("src") == "tvmaze")
+    imdb_total = sum(1 for v in items.values() if v.get("src") == "imdb")
+    upcoming_total = sum(1 for v in items.values() if v.get("nx"))
+
+    out = {
+        "schema": 2,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "catalog_version": manifest.get("version") or "",
+        "series_total": len(series_list),
+        "resolved_count": len(items),
+        "tvmaze_count": tvmaze_total,
+        "imdb_count": imdb_total,
+        "upcoming_count": upcoming_total,
+        "items": items,
+        "by_imdb": by_imdb,
+    }
+    with open(OUT_FILE, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    size_kb = os.path.getsize(OUT_FILE) / 1024.0
+    print(f"Wrote {OUT_FILE} ({size_kb:.1f} KB): resolved={len(items)}/{len(series_list)} tvmaze={tvmaze_total} imdb={imdb_total} upcoming={upcoming_total}")
+
+
+if __name__ == "__main__":
+    main()
