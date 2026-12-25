@@ -2,12 +2,15 @@
 """Build catalog-matched series_schedules.json for CD Plus (moviebrowser-data).
 
 Sources (running on GitHub Actions outside Iran, zero filtering):
-  1. TVMaze API (primary): exact next-episode airtime, weekday, network, status, ended year, previous episode.
+  1. TVMaze API (?embed[]=episodes — 1 call per show!):
+     exact next-episode airtime, weekday, network, status, ended year,
+     last aired episode, PLUS exact cumulative total aired seasons (tsn) & total aired episodes (tep).
   2. IMDb Suggest + GraphQL (fallback): catches regional/Iranian/Turkish shows missing from TVMaze.
 
 Incremental smart caching:
-  - Already-ended shows checked within the last 30 days are reused without re-querying TVMaze.
+  - Already-ended shows with tsn+tep checked within the last 30 days are reused without re-querying TVMaze.
   - Running / TBD / In Development / newly added series are refreshed every daily run.
+  - Stored TVMaze IDs (tid) are always reused even on --full runs, halving total API calls.
 """
 import argparse
 import json
@@ -135,8 +138,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 _no_redir_opener = urllib.request.build_opener(NoRedirect)
 
 
-def http_json(url: str, headers=None, data=None, timeout=20, is_tvmaze=False):
-    hdrs = {"User-Agent": "cdplus-live/2.0"}
+def http_json(url: str, headers=None, data=None, timeout=25, is_tvmaze=False):
+    hdrs = {"User-Agent": "cdplus-live/2.1"}
     if headers:
         hdrs.update(headers)
     for attempt in range(4):
@@ -168,7 +171,7 @@ def tvmaze_lookup_id_by_imdb(imdb_id: str):
     url = f"https://api.tvmaze.com/lookup/shows?imdb={urllib.parse.quote(imdb_id)}"
     for attempt in range(4):
         pace_tvmaze()
-        req = urllib.request.Request(url, headers={"User-Agent": "cdplus-live/2.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "cdplus-live/2.1"})
         try:
             with _no_redir_opener.open(req, timeout=15) as r:
                 data = json.loads(r.read().decode("utf-8"))
@@ -205,10 +208,52 @@ def map_tvmaze_status(raw: str) -> str:
     return "unknown"
 
 
+def parse_ep_epoch(ep: dict):
+    ts = ep.get("airstamp") or ""
+    if ts:
+        try:
+            return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            pass
+    ad = ep.get("airdate") or ""
+    if len(ad) >= 10:
+        try:
+            return datetime.fromisoformat(ad[:10] + "T18:00:00+00:00").timestamp()
+        except Exception:
+            pass
+    return None
+
+
 def parse_tvmaze_show(show: dict, now_ts: int) -> dict:
     emb = show.get("_embedded") or {}
-    nxt = emb.get("nextepisode")
-    prv = emb.get("previousepisode")
+    raw_eps = emb.get("episodes") or []
+    reg_eps = [e for e in raw_eps if isinstance(e, dict) and (e.get("type") or "regular") == "regular"]
+    if not reg_eps and raw_eps:
+        reg_eps = [e for e in raw_eps if isinstance(e, dict)]
+
+    aired = []
+    upcoming = []
+    for ep in reg_eps:
+        ep_ts = parse_ep_epoch(ep)
+        if ep_ts is None:
+            continue
+        if ep_ts <= now_ts:
+            aired.append((ep_ts, ep))
+        else:
+            upcoming.append((ep_ts, ep))
+
+    aired.sort(key=lambda x: (x[0], int(x[1].get("season") or 0), int(x[1].get("number") or 0)))
+    upcoming.sort(key=lambda x: (x[0], int(x[1].get("season") or 0), int(x[1].get("number") or 0)))
+
+    nxt = upcoming[0][1] if upcoming else emb.get("nextepisode")
+    prv = aired[-1][1] if aired else emb.get("previousepisode")
+
+    aired_seasons = {int(ep.get("season")) for _, ep in aired if ep.get("season") and int(ep.get("season")) > 0}
+    total_seasons = len(aired_seasons)
+    if prv and prv.get("season") and int(prv["season"]) > total_seasons:
+        total_seasons = int(prv["season"])
+    total_episodes = len(aired)
+
     net = (show.get("network") or {}).get("name") or (show.get("webChannel") or {}).get("name") or ""
     sched = show.get("schedule") or {}
     days = sched.get("days") or []
@@ -230,6 +275,10 @@ def parse_tvmaze_show(show: dict, now_ts: int) -> dict:
         entry["time"] = t_str
     if end_year:
         entry["end"] = end_year
+    if total_seasons > 0:
+        entry["tsn"] = total_seasons
+    if total_episodes > 0:
+        entry["tep"] = total_episodes
 
     if isinstance(nxt, dict) and (nxt.get("airstamp") or nxt.get("airdate")):
         nx_obj = {}
@@ -365,12 +414,12 @@ def is_series(m: dict) -> bool:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--full", action="store_true", help="Ignore 30-day cache for ended shows")
+    ap.add_argument("--full", action="store_true", help="Ignore 30-day cache for ended shows (still reuses stored TVMaze tid)")
     args = ap.parse_args()
 
     now_ts = int(time.time())
     prev_items = {}
-    if not args.full and os.path.exists(OUT_FILE):
+    if os.path.exists(OUT_FILE):
         try:
             old = json.load(open(OUT_FILE, "r", encoding="utf-8"))
             if old.get("schema") == 2 and isinstance(old.get("items"), dict):
@@ -413,6 +462,7 @@ def main():
             not args.full
             and isinstance(prev, dict)
             and prev.get("s") == "ended"
+            and prev.get("tep")
             and (now_ts - int(prev.get("ck") or 0)) < ENDED_REUSE_SECONDS
         ):
             items[mid] = prev
@@ -422,21 +472,21 @@ def main():
             continue
 
         entry = None
-        # 1a. Fast path: reuse stored TVMaze show ID
+        # 1a. Fast path: reuse stored TVMaze show ID directly with embed[]=episodes (1 call!)
         if isinstance(prev, dict) and prev.get("tid"):
             show = http_json(
-                f"https://api.tvmaze.com/shows/{int(prev['tid'])}?embed[]=nextepisode&embed[]=previousepisode",
+                f"https://api.tvmaze.com/shows/{int(prev['tid'])}?embed[]=episodes",
                 is_tvmaze=True,
             )
             if show and show.get("id"):
                 entry = parse_tvmaze_show(show, now_ts)
 
-        # 1b. TVMaze lookup by IMDb ID (301 header -> 1 full GET)
+        # 1b. TVMaze lookup by IMDb ID (301 header -> 1 full GET with embed[]=episodes)
         if entry is None and IMDB_TT_RE.match(imdb_id):
             tid = tvmaze_lookup_id_by_imdb(imdb_id)
             if tid:
                 show = http_json(
-                    f"https://api.tvmaze.com/shows/{tid}?embed[]=nextepisode&embed[]=previousepisode",
+                    f"https://api.tvmaze.com/shows/{tid}?embed[]=episodes",
                     is_tvmaze=True,
                 )
                 if show and show.get("id"):
@@ -447,7 +497,7 @@ def main():
             q_url = (
                 "https://api.tvmaze.com/singlesearch/shows?q="
                 + urllib.parse.quote(query)
-                + "&embed[]=nextepisode&embed[]=previousepisode"
+                + "&embed[]=episodes"
             )
             show = http_json(q_url, is_tvmaze=True)
             if show and show.get("id"):
@@ -471,6 +521,7 @@ def main():
     tvmaze_total = sum(1 for v in items.values() if v.get("src") == "tvmaze")
     imdb_total = sum(1 for v in items.values() if v.get("src") == "imdb")
     upcoming_total = sum(1 for v in items.values() if v.get("nx"))
+    with_tep = sum(1 for v in items.values() if v.get("tep"))
 
     out = {
         "schema": 2,
@@ -481,13 +532,14 @@ def main():
         "tvmaze_count": tvmaze_total,
         "imdb_count": imdb_total,
         "upcoming_count": upcoming_total,
+        "with_total_episodes": with_tep,
         "items": items,
         "by_imdb": by_imdb,
     }
     with open(OUT_FILE, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
     size_kb = os.path.getsize(OUT_FILE) / 1024.0
-    print(f"Wrote {OUT_FILE} ({size_kb:.1f} KB): resolved={len(items)}/{len(series_list)} tvmaze={tvmaze_total} imdb={imdb_total} upcoming={upcoming_total}")
+    print(f"Wrote {OUT_FILE} ({size_kb:.1f} KB): resolved={len(items)}/{len(series_list)} with_tep={with_tep} upcoming={upcoming_total}")
 
 
 if __name__ == "__main__":
