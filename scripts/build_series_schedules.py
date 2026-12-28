@@ -541,6 +541,11 @@ def main():
         imdb_id = (m.get("imdb_id") or "").strip()
         query = resolve_alias(title, en_title)
 
+        is_iranian = (
+            (m.get("category") or "").lower() == "iranian_series"
+            or "ایران" in (m.get("country") or "")
+            or "iran" in (m.get("country") or "").lower()
+        )
         prev = prev_items.get(mid)
         if (
             not args.full
@@ -548,6 +553,7 @@ def main():
             and prev.get("s") == "ended"
             and prev.get("tep")
             and (now_ts - int(prev.get("ck") or 0)) < ENDED_REUSE_SECONDS
+            and not (is_iranian and prev.get("src") == "tvmaze")
         ):
             items[mid] = prev
             if IMDB_TT_RE.match(imdb_id):
@@ -562,7 +568,7 @@ def main():
                 f"https://api.tvmaze.com/shows/{int(prev['tid'])}?embed[]=episodes",
                 is_tvmaze=True,
             )
-            if show and show.get("id"):
+            if show and show.get("id") and (not is_iranian or is_iranian_tvmaze_show(show)):
                 entry = parse_tvmaze_show(show, now_ts)
 
         # 1b. TVMaze lookup by IMDb ID (301 header -> 1 full GET with embed[]=episodes)
@@ -573,20 +579,18 @@ def main():
                     f"https://api.tvmaze.com/shows/{tid}?embed[]=episodes",
                     is_tvmaze=True,
                 )
-                if show and show.get("id"):
+                if show and show.get("id") and (not is_iranian or is_iranian_tvmaze_show(show)):
                     entry = parse_tvmaze_show(show, now_ts)
 
-        is_iranian = (
-            (m.get("category") or "").lower() == "iranian_series"
-            or "ایران" in (m.get("country") or "")
-            or "iran" in (m.get("country") or "").lower()
-        )
         # 1c. TVMaze lookup by Persian/Finglish alias or English title
+        # For Iranian series that already have a real IMDb ID (not indexed on TVMaze),
+        # NEVER fall back to unguarded TVMaze singlesearch — go straight to IMDb GraphQL by imdb_id!
         if entry is None and len(query) >= 2:
-            if is_iranian and not IMDB_TT_RE.match(imdb_id):
-                show = tvmaze_search_iranian(query)
-                if show and show.get("id"):
-                    entry = parse_tvmaze_show(show, now_ts)
+            if is_iranian:
+                if not IMDB_TT_RE.match(imdb_id):
+                    show = tvmaze_search_iranian(query)
+                    if show and show.get("id"):
+                        entry = parse_tvmaze_show(show, now_ts)
             else:
                 q_url = (
                     "https://api.tvmaze.com/singlesearch/shows?q="
