@@ -82,6 +82,41 @@ SERIES_TITLE_ALIASES = {
     "یاغی": "Rebel",
     "خاتون": "Khatoon",
     "قورباغه": "Frog",
+    "پایتخت": "Paytakht",
+    "مختارنامه": "Mokhtarnameh",
+    "یوسف پیامبر": "Prophet Joseph",
+    "بامداد خمار": "Bamdad-e Khomar",
+    "آبان": "Aban",
+    "سووشون": "Suvashun",
+    "شغال": "Shoghal",
+    "محکوم": "Mahkum",
+    "زیرخاکی": "Zir Khaki",
+    "شب‌های برره": "Barareh Nights",
+    "قهوه تلخ": "Ghahve-ye Talkh",
+    "هم‌گناه": "Hamgonah",
+    "آقازاده": "Aghazadeh",
+    "ملکه گدایان": "Malake Gedayan",
+    "مانکن": "Mannequin",
+    "عاشقانه": "Asheghaneh",
+    "ممنوعه": "Mamnooe",
+    "قلب یخی": "Qalb-e Yakhi",
+    "دل": "Del",
+    "گیسو": "Gisoo",
+    "میدان سرخ": "Meydan-e Sorkh",
+    "خسوف": "Khosoof",
+    "بی‌گناه": "Bi Gonah",
+    "خون سرد": "Khoon Sard",
+    "رهایم کن": "Rahayam Kon",
+    "سرگیجه": "Sargijeh",
+    "جنگل آسفالت": "Asphalt Jungle",
+    "داریوش": "Dariush",
+    "گردن‌زنی": "Gardan Zani",
+    "ازازیل": "Azazil",
+    "بازنده": "Bazandeh",
+    "قطب شمال": "Ghotb-e Shomal",
+    "شکارگاه": "Shekargah",
+    "اجل معلق": "Ajal Moalagh",
+    "جزر و مد": "Jazr va Mad",
 }
 
 IMDB_TT_RE = re.compile(r"^tt\d{5,}$")
@@ -307,9 +342,43 @@ def parse_tvmaze_show(show: dict, now_ts: int) -> dict:
     return entry
 
 
-def resolve_imdb_fallback(imdb_id: str, query: str, now_ts: int):
-    target_id = imdb_id if IMDB_TT_RE.match(imdb_id or "") else ""
-    if not target_id:
+def is_iranian_tvmaze_show(show: dict) -> bool:
+    if not isinstance(show, dict):
+        return False
+    lang = (show.get("language") or "").lower()
+    if lang in ("persian", "farsi"):
+        return True
+    for k in ("network", "webChannel"):
+        c = ((show.get(k) or {}).get("country") or {}).get("code") or ""
+        if c.upper() == "IR":
+            return True
+    return False
+
+
+def tvmaze_search_iranian(query: str):
+    if len(query) < 2:
+        return None
+    q_url = "https://api.tvmaze.com/search/shows?q=" + urllib.parse.quote(query)
+    hits = http_json(q_url, is_tvmaze=True)
+    if not isinstance(hits, list):
+        return None
+    for h in hits[:8]:
+        sh = (h or {}).get("show") or {}
+        if sh.get("id") and is_iranian_tvmaze_show(sh):
+            full = http_json(
+                f"https://api.tvmaze.com/shows/{int(sh['id'])}?embed[]=episodes",
+                is_tvmaze=True,
+            )
+            if full and full.get("id"):
+                return full
+    return None
+
+
+def resolve_imdb_fallback(imdb_id: str, query: str, now_ts: int, require_iran: bool = False):
+    candidates = []
+    if IMDB_TT_RE.match(imdb_id or ""):
+        candidates.append(imdb_id)
+    else:
         clean = to_ascii_query(query)
         if len(clean) >= 2 and clean[0].isalnum():
             url = f"https://v3.sg.media-imdb.com/suggestion/{clean[0].lower()}/{urllib.parse.quote(clean)}.json"
@@ -319,20 +388,21 @@ def resolve_imdb_fallback(imdb_id: str, query: str, now_ts: int):
                 qid = (item.get("qid") or "").lower()
                 ql = (item.get("q") or "").lower()
                 if IMDB_TT_RE.match(cid) and (qid in ("tvseries", "tvminiseries") or "tv" in ql):
-                    target_id = cid
-                    break
-    if not target_id:
+                    candidates.append(cid)
+                    if len(candidates) >= (4 if require_iran else 1):
+                        break
+    if not candidates:
         return None
 
     gql = (
         "query SeriesInfo($id: ID!) { title(id: $id) { "
+        "countriesOfOrigin { countries { id } } "
         "releaseYear { year endYear } "
         "episodes { seasons { number } episodes(first: 1) { total } displayableSeasons(first: 25) { total } "
         "latest: episodes(first: 12, sort: { by: RELEASE_DATE, order: DESC }) { "
         "edges { node { titleText { text } releaseDate { year month day } "
         "series { episodeNumber { seasonNumber episodeNumber } } } } } } } }"
     )
-    payload = json.dumps({"query": gql, "variables": {"id": target_id}}).encode("utf-8")
     hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -343,8 +413,22 @@ def resolve_imdb_fallback(imdb_id: str, query: str, now_ts: int):
         "Origin": "https://www.imdb.com",
         "Referer": "https://www.imdb.com/",
     }
-    resp = http_json("https://api.graphql.imdb.com/", headers=hdrs, data=payload, timeout=15)
-    title_obj = ((resp or {}).get("data") or {}).get("title")
+    title_obj = None
+    for target_id in candidates:
+        payload = json.dumps({"query": gql, "variables": {"id": target_id}}).encode("utf-8")
+        resp = http_json("https://api.graphql.imdb.com/", headers=hdrs, data=payload, timeout=15)
+        cand_obj = ((resp or {}).get("data") or {}).get("title")
+        if not cand_obj:
+            continue
+        if require_iran and not IMDB_TT_RE.match(imdb_id or ""):
+            c_ids = [
+                (c or {}).get("id", "").upper()
+                for c in ((cand_obj.get("countriesOfOrigin") or {}).get("countries") or [])
+            ]
+            if "IR" not in c_ids:
+                continue
+        title_obj = cand_obj
+        break
     if not title_obj:
         return None
     ry = title_obj.get("releaseYear") or {}
@@ -407,7 +491,7 @@ def is_series(m: dict) -> bool:
         return True
     if m.get("media_type") == "series":
         return True
-    if (m.get("seasons_count") or 0) > 0:
+    if (m.get("seasons_count") or 0) > 0 or (m.get("episodes_count") or 0) > 0:
         return True
     return False
 
@@ -492,20 +576,30 @@ def main():
                 if show and show.get("id"):
                     entry = parse_tvmaze_show(show, now_ts)
 
+        is_iranian = (
+            (m.get("category") or "").lower() == "iranian_series"
+            or "ایران" in (m.get("country") or "")
+            or "iran" in (m.get("country") or "").lower()
+        )
         # 1c. TVMaze lookup by Persian/Finglish alias or English title
         if entry is None and len(query) >= 2:
-            q_url = (
-                "https://api.tvmaze.com/singlesearch/shows?q="
-                + urllib.parse.quote(query)
-                + "&embed[]=episodes"
-            )
-            show = http_json(q_url, is_tvmaze=True)
-            if show and show.get("id"):
-                entry = parse_tvmaze_show(show, now_ts)
+            if is_iranian and not IMDB_TT_RE.match(imdb_id):
+                show = tvmaze_search_iranian(query)
+                if show and show.get("id"):
+                    entry = parse_tvmaze_show(show, now_ts)
+            else:
+                q_url = (
+                    "https://api.tvmaze.com/singlesearch/shows?q="
+                    + urllib.parse.quote(query)
+                    + "&embed[]=episodes"
+                )
+                show = http_json(q_url, is_tvmaze=True)
+                if show and show.get("id"):
+                    entry = parse_tvmaze_show(show, now_ts)
 
         # 2. IMDb GraphQL fallback for anything missing from TVMaze
         if entry is None:
-            entry = resolve_imdb_fallback(imdb_id, query, now_ts)
+            entry = resolve_imdb_fallback(imdb_id, query, now_ts, require_iran=is_iranian)
 
         if entry is not None:
             items[mid] = entry
